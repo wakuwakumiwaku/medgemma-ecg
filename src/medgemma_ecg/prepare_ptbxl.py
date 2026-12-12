@@ -5,13 +5,14 @@ import ast
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 from pathlib import Path
 
 import numpy as np
 
-from medgemma_ecg.manifest import write_jsonl
+from medgemma_ecg.manifest import MISSING_IDENTIFIER_VALUES, write_jsonl
 
 CANONICAL_LEADS = ["I", "II", "III", "aVR", "aVL", "aVF", "V1", "V2", "V3", "V4", "V5", "V6"]
 DISPLAY_ORDER = [
@@ -181,6 +182,46 @@ def make_target(
     }
 
 
+def _positive_integer(value: object, field: str) -> int:
+    # Accept integral CSV decimals but never truncate IDs or fractional folds.
+    match = re.fullmatch(r"([0-9]+)(?:\.0+)?", str(value).strip())
+    if not match or int(match[1]) == 0:
+        raise ValueError(f"PTB-XL {field} must be a positive integer")
+    return int(match[1])
+
+
+def _plan_records(records, root: Path, filename_column: str) -> list[tuple]:
+    """Check the entire selection before opening a waveform or replacing an image."""
+    if records.empty:
+        raise ValueError("PTB-XL selection is empty")
+    seen = set()
+    patients = {}
+    waveforms = {}
+    plan = []
+    for _, row in records.iterrows():
+        ecg_id = _positive_integer(row["ecg_id"], "ecg_id")
+        if ecg_id in seen:
+            raise ValueError("duplicate ecg_id in PTB-XL selection")
+        seen.add(ecg_id)
+        split = split_from_fold(_positive_integer(row["strat_fold"], "strat_fold"))
+        patient = str(row["patient_id"]).strip()
+        if patient.lower() in MISSING_IDENTIFIER_VALUES:
+            raise ValueError("PTB-XL patient_id must be non-empty")
+        # The database also represents numeric patient IDs as e.g. 123.0.
+        numeric = re.fullmatch(r"([0-9]+)(?:\.0+)?", patient)
+        key = str(int(numeric[1])) if numeric else patient
+        if patients.setdefault(key, split) != split:
+            raise ValueError("PTB-XL patient appears in multiple splits")
+        record = str(row[filename_column])
+        if record.strip().lower() in MISSING_IDENTIFIER_VALUES:
+            raise ValueError(f"PTB-XL {filename_column} must be non-empty")
+        resolved = (root / record).resolve()
+        if waveforms.setdefault(resolved, split) != split:
+            raise ValueError("PTB-XL waveform appears in multiple splits")
+        plan.append((f"ptbxl-{ecg_id:05d}", patient, split, row))
+    return plan
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Render PTB-XL records and create manifests")
     parser.add_argument("--ptbxl-root", type=Path, required=True)
@@ -198,17 +239,20 @@ def main() -> None:
     if not database_csv.is_file() or not statements_csv.is_file():
         raise SystemExit("PTB-XL metadata files were not found under --ptbxl-root")
 
-    records = pd.read_csv(database_csv, index_col="ecg_id")
+    records = pd.read_csv(
+        database_csv, dtype={"ecg_id": str, "strat_fold": str, "patient_id": str}
+    )
     statements = pd.read_csv(statements_csv, index_col=0)
     if args.limit is not None:
+        if args.limit <= 0:
+            raise ValueError("--limit must be positive")
         records = records.iloc[: args.limit]
 
     split_rows: dict[str, list[dict]] = {"train": [], "validation": [], "test": []}
     filename_column = "filename_lr" if args.sampling_rate == 100 else "filename_hr"
 
-    for number, (ecg_id, row) in enumerate(records.iterrows(), start=1):
-        split = split_from_fold(int(row["strat_fold"]))
-        sample_id = f"ptbxl-{int(ecg_id):05d}"
+    plan = _plan_records(records, args.ptbxl_root, filename_column)
+    for number, (sample_id, patient, split, row) in enumerate(plan, start=1):
         record_rel = str(row[filename_column])
         record_path = args.ptbxl_root / record_rel
         # ECG IDs are only unique within a dataset. Bind cached pixels to the
@@ -233,7 +277,7 @@ def main() -> None:
         split_rows[split].append(
             {
                 "id": sample_id,
-                "patient_id": str(row["patient_id"]),
+                "patient_id": patient,
                 "split": split,
                 "image": image_value,
                 "labels": labels,

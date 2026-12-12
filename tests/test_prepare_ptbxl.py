@@ -81,6 +81,69 @@ def prepare(
     return rows[0]
 
 
+@pytest.mark.parametrize(
+    ("patch", "message"),
+    [
+        ({"ecg_id": "01"}, "duplicate ecg_id"),
+        ({"ecg_id": "2.5"}, "ecg_id"),
+        ({"strat_fold": "8.9"}, "strat_fold"),
+        ({"strat_fold": "11"}, "strat_fold"),
+        ({"patient_id": "  "}, "patient_id"),
+        ({"patient_id": "NaN"}, "patient_id"),
+        ({"filename_lr": ""}, "filename_lr"),
+        ({"strat_fold": "9", "patient_id": " synthetic-patient "}, "multiple splits"),
+        ({"strat_fold": "10", "patient_id": "synthetic-patient"}, "multiple splits"),
+        ({"strat_fold": "10", "filename_lr": "records100/./synthetic"}, "waveform"),
+    ],
+)
+def test_metadata_failure_on_later_row_precedes_any_waveform_read(
+    ptbxl_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch: dict, message: str
+) -> None:
+    database = ptbxl_root / "ptbxl_database.csv"
+    first = pd.read_csv(database).iloc[0].to_dict()
+    second = {**first, "ecg_id": 2, "patient_id": "other", "filename_lr": "second", **patch}
+    pd.DataFrame([first, second]).to_csv(database, index=False)
+    output = tmp_path / "processed"
+    output.mkdir()
+    previous = output / "train.jsonl"
+    previous.write_bytes(b"previous manifest")
+    monkeypatch.setattr(wfdb, "rdrecord", lambda *_: pytest.fail("read before split validation"))
+
+    with pytest.raises(ValueError, match=message):
+        prepare(monkeypatch, ptbxl_root, output, 100)
+    assert list(output.iterdir()) == [previous]
+    assert previous.read_bytes() == b"previous manifest"
+
+
+@pytest.mark.parametrize("limit", ["0", "-1"])
+def test_nonpositive_limit_does_not_publish_empty_splits(
+    ptbxl_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    output = tmp_path / "processed"
+    with pytest.raises(ValueError, match="limit must be positive"):
+        prepare(monkeypatch, ptbxl_root, output, 100, "--limit", limit)
+    assert not output.exists()
+
+
+def test_patient_can_have_multiple_training_records_and_limit_selects_before_validation(
+    ptbxl_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = ptbxl_root / "ptbxl_database.csv"
+    first = pd.read_csv(database).iloc[0].to_dict()
+    second = {**first, "ecg_id": 2, "strat_fold": 8}
+    third = {**first, "ecg_id": 3, "strat_fold": 10}
+    pd.DataFrame([first, second, third]).to_csv(database, index=False)
+    output = tmp_path / "processed"
+    monkeypatch.setattr(sys, "argv", [
+        "prepare", "--ptbxl-root", str(ptbxl_root), "--output-root", str(output), "--limit", "2"
+    ])
+    main()
+    rows = load_jsonl(output / "train.jsonl")
+    assert [row["id"] for row in rows] == ["ptbxl-00001", "ptbxl-00002"]
+    assert {row["patient_id"] for row in rows} == {"synthetic-patient"}
+    assert load_jsonl(output / "test.jsonl") == []
+
+
 @pytest.mark.parametrize(("first_rate", "second_rate"), [(100, 500), (500, 100)])
 def test_sampling_rate_change_uses_matching_waveform(
     tmp_path: Path,

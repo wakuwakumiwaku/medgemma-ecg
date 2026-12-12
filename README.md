@@ -76,7 +76,13 @@ python -m medgemma_ecg.manifest \
   data/processed/ptbxl/test.jsonl
 ```
 
-The recommended PTB-XL folds are preserved: folds 1 through 8 for training, fold 9 for validation, and fold 10 for testing. The validator rejects patient leakage across splits.
+The recommended PTB-XL folds are preserved: folds 1 through 8 for training, fold 9 for validation, and fold 10 for testing.
+
+Preparation checks the entire selected range (after `--limit`) before reading
+waveforms. It rejects missing patient IDs, duplicate ECG IDs, fractional IDs or
+folds, and any patient or resolved waveform path shared across splits. Multiple
+records for one patient within a split are allowed. The manifest validator also
+checks patient separation across input files.
 
 Rendered images are cached under `images/<sampling-rate>hz/<split>/`. Image
 filenames include a SHA-256 digest of the resolved source waveform path, so using

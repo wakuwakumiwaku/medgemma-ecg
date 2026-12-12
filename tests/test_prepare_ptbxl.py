@@ -81,6 +81,121 @@ def prepare(
     return rows[0]
 
 
+@pytest.mark.parametrize(
+    ("patch", "message"),
+    [
+        ({"ecg_id": "01"}, "duplicate ecg_id"),
+        ({"ecg_id": "2.5"}, "ecg_id"),
+        ({"strat_fold": "8.9"}, "strat_fold"),
+        ({"strat_fold": "11"}, "strat_fold"),
+        ({"patient_id": "  "}, "patient_id"),
+        ({"patient_id": "NaN"}, "patient_id"),
+        ({"filename_lr": ""}, "filename_lr"),
+        ({"strat_fold": "9", "patient_id": " synthetic-patient "}, "multiple splits"),
+        ({"strat_fold": "10", "patient_id": "synthetic-patient"}, "multiple splits"),
+        ({"strat_fold": "10", "filename_lr": "records100/./synthetic"}, "waveform"),
+    ],
+)
+def test_metadata_failure_on_later_row_precedes_any_waveform_read(
+    ptbxl_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch: dict, message: str
+) -> None:
+    database = ptbxl_root / "ptbxl_database.csv"
+    first = pd.read_csv(database).iloc[0].to_dict()
+    second = {**first, "ecg_id": 2, "patient_id": "other", "filename_lr": "second", **patch}
+    pd.DataFrame([first, second]).to_csv(database, index=False)
+    output = tmp_path / "processed"
+    output.mkdir()
+    previous = output / "train.jsonl"
+    previous.write_bytes(b"previous manifest")
+    monkeypatch.setattr(wfdb, "rdrecord", lambda *_: pytest.fail("read before split validation"))
+
+    with pytest.raises(ValueError, match=message):
+        prepare(monkeypatch, ptbxl_root, output, 100)
+    assert list(output.iterdir()) == [previous]
+    assert previous.read_bytes() == b"previous manifest"
+
+
+@pytest.mark.parametrize("limit", ["0", "-1"])
+def test_nonpositive_limit_does_not_publish_empty_splits(
+    ptbxl_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    output = tmp_path / "processed"
+    with pytest.raises(ValueError, match="limit must be positive"):
+        prepare(monkeypatch, ptbxl_root, output, 100, "--limit", limit)
+    assert not output.exists()
+
+
+def test_patient_can_have_multiple_training_records_and_limit_selects_before_validation(
+    ptbxl_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = ptbxl_root / "ptbxl_database.csv"
+    first = pd.read_csv(database).iloc[0].to_dict()
+    second = {**first, "ecg_id": 2, "strat_fold": 8}
+    third = {**first, "ecg_id": 3, "strat_fold": 10}
+    pd.DataFrame([first, second, third]).to_csv(database, index=False)
+    output = tmp_path / "processed"
+    monkeypatch.setattr(sys, "argv", [
+        "prepare", "--ptbxl-root", str(ptbxl_root), "--output-root", str(output), "--limit", "2"
+    ])
+    main()
+    rows = load_jsonl(output / "train.jsonl")
+    assert [row["id"] for row in rows] == ["ptbxl-00001", "ptbxl-00002"]
+    assert {row["patient_id"] for row in rows} == {"synthetic-patient"}
+    assert load_jsonl(output / "test.jsonl") == []
+
+
+@pytest.mark.parametrize(("requested", "actual"), [(100, 500), (500, 100)])
+def test_wrong_wfdb_rate_cannot_replace_existing_outputs(
+    ptbxl_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requested: int, actual: int
+) -> None:
+    output = tmp_path / "processed"
+    initial = prepare(monkeypatch, ptbxl_root, output, requested)
+    before = {p: p.read_bytes() for p in output.rglob("*") if p.is_file()}
+    database = ptbxl_root / "ptbxl_database.csv"
+    records = pd.read_csv(database)
+    records["filename_lr" if requested == 100 else "filename_hr"] = f"records{actual}/synthetic"
+    records.to_csv(database, index=False)
+    with pytest.raises(ValueError, match="sampling rate"):
+        prepare(monkeypatch, ptbxl_root, output, requested, "--overwrite")
+    assert resolve_image_path(initial) in before
+    assert {p: p.read_bytes() for p in output.rglob("*") if p.is_file()} == before
+
+
+def write_calibrated_signal(root: Path, units: list[str]) -> None:
+    # The same physical samples stored with a different gain in each lead.
+    gains = {"V": 1_000_000, "mV": 1_000, "uV": 1}
+    samples = np.tile((np.arange(1000) % 400 - 200)[:, None], (1, 12))
+    wfdb.wrsamp(
+        record_name="synthetic", fs=100, units=units, sig_name=CANONICAL_LEADS,
+        d_signal=samples, fmt=["16"] * 12, adc_gain=[gains.get(u, 1) for u in units],
+        baseline=[0] * 12, write_dir=str(root / "records100"),
+    )
+
+
+def test_mixed_voltage_units_match_millivolt_reference_pixels(
+    ptbxl_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_calibrated_signal(ptbxl_root, ["mV"] * 12)
+    reference = prepare(monkeypatch, ptbxl_root, tmp_path / "reference", 100)
+    write_calibrated_signal(ptbxl_root, ["V", "uV", "mV"] * 4)
+    mixed = prepare(monkeypatch, ptbxl_root, tmp_path / "mixed", 100)
+    with (
+        Image.open(resolve_image_path(reference)) as expected,
+        Image.open(resolve_image_path(mixed)) as actual,
+    ):
+        np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
+def test_unknown_voltage_unit_does_not_create_a_cache_entry(
+    ptbxl_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_calibrated_signal(ptbxl_root, ["mV"] * 11 + ["adu"])
+    output = tmp_path / "processed"
+    with pytest.raises(ValueError, match="unit"):
+        prepare(monkeypatch, ptbxl_root, output, 100)
+    assert not output.exists()
+
+
 @pytest.mark.parametrize(("first_rate", "second_rate"), [(100, 500), (500, 100)])
 def test_sampling_rate_change_uses_matching_waveform(
     tmp_path: Path,

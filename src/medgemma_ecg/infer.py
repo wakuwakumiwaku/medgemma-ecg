@@ -7,6 +7,7 @@ from pathlib import Path
 from PIL import Image
 
 from medgemma_ecg.prompts import training_messages
+from medgemma_ecg.strict_json import strict_decoder
 
 
 def extract_json(text: str) -> dict | None:
@@ -20,10 +21,10 @@ def extract_json(text: str) -> dict | None:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         text = "\n".join(lines).strip()
+    decoder = strict_decoder()
     try:
-        value = json.loads(text)
+        value = decoder.decode(text)
     except json.JSONDecodeError:
-        decoder = json.JSONDecoder()
         candidates: list[tuple[int, dict]] = []
         depth = 0
         in_string = False
@@ -52,9 +53,14 @@ def extract_json(text: str) -> dict | None:
                 candidate, end = decoder.raw_decode(text, index)
             except json.JSONDecodeError:
                 continue
+            except ValueError:
+                # Do not substitute an earlier example for an ambiguous answer.
+                return None
             if isinstance(candidate, dict):
                 candidates.append((end - index, candidate))
         return max(candidates, default=(0, None), key=lambda item: item[0])[1]
+    except ValueError:
+        return None
     return value if isinstance(value, dict) else None
 
 

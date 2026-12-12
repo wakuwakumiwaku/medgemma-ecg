@@ -76,7 +76,19 @@ python -m medgemma_ecg.manifest \
   data/processed/ptbxl/test.jsonl
 ```
 
-The recommended PTB-XL folds are preserved: folds 1 through 8 for training, fold 9 for validation, and fold 10 for testing. The validator rejects patient leakage across splits.
+The recommended PTB-XL folds are preserved: folds 1 through 8 for training, fold 9 for validation, and fold 10 for testing.
+
+Preparation checks the entire selected range (after `--limit`) before reading
+waveforms. It rejects missing patient IDs, duplicate ECG IDs, fractional IDs or
+folds, and any patient or resolved waveform path shared across splits. Multiple
+records for one patient within a split are allowed. The manifest validator also
+checks patient separation across input files.
+
+The WFDB sampling rate must match the selected 100 or 500 Hz source. Before
+plotting, each lead is converted from volts, millivolts or microvolts to mV
+using the physical units in the header. Missing or unsupported units stop the
+render. The `-mv-` filename marker separates these images from older renders
+that assumed millivolts; the previous files are not deleted.
 
 Rendered images are cached under `images/<sampling-rate>hz/<split>/`. Image
 filenames include a SHA-256 digest of the resolved source waveform path, so using
@@ -154,6 +166,11 @@ confidence. Intervals record how many resamples had a defined metric, so rare-la
 results do not silently turn undefined sensitivity or precision into zero. Use
 `--bootstrap-samples 0` only when a quick point-estimate check is needed. Duplicate or
 mismatched sample IDs are rejected instead of being silently overwritten.
+Manifests and generated responses reject duplicate JSON fields (including in
+nested objects) and non-finite numbers. A second `labels` value cannot silently
+replace the first. JSONL errors identify the file and line. Invalid generated
+objects remain unparsed rather than falling back to an earlier example.
+
 Every evaluation row must include a `labels` list; use `[]` to record no labels.
 For prediction files produced by this project's predictor, `parsed` must also be
 a JSON object with a valid `labels` list matching the exported labels after

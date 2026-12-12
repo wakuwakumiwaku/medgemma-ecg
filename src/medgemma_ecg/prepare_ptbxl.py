@@ -5,13 +5,14 @@ import ast
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 from pathlib import Path
 
 import numpy as np
 
-from medgemma_ecg.manifest import write_jsonl
+from medgemma_ecg.manifest import MISSING_IDENTIFIER_VALUES, write_jsonl
 
 CANONICAL_LEADS = ["I", "II", "III", "aVR", "aVL", "aVF", "V1", "V2", "V3", "V4", "V5", "V6"]
 DISPLAY_ORDER = [
@@ -181,6 +182,64 @@ def make_target(
     }
 
 
+def _millivolts(record, requested_rate: int) -> np.ndarray:
+    """Match the WFDB time base and lead amplitudes to the chart calibration."""
+    if record.fs != requested_rate:
+        raise ValueError(f"WFDB sampling rate {record.fs} does not match {requested_rate} Hz")
+    units = record.units
+    if units is None or len(units) != len(record.sig_name):
+        raise ValueError("WFDB requires one voltage unit per lead")
+    # WFDB p_signal already accounts for each channel's ADC gain and baseline.
+    # Only convert the physical units, in the original channel order.
+    scales = {"V": 1000.0, "mV": 1.0, "uV": 0.001, "µV": 0.001, "μV": 0.001}
+    factors = []
+    for index, unit in enumerate(units):
+        if unit not in scales:
+            raise ValueError(f"Unsupported WFDB voltage unit at channel {index}: {unit!r}")
+        factors.append(scales[unit])
+    return record.p_signal * np.asarray(factors)
+
+
+def _positive_integer(value: object, field: str) -> int:
+    # Accept integral CSV decimals but never truncate IDs or fractional folds.
+    match = re.fullmatch(r"([0-9]+)(?:\.0+)?", str(value).strip())
+    if not match or int(match[1]) == 0:
+        raise ValueError(f"PTB-XL {field} must be a positive integer")
+    return int(match[1])
+
+
+def _plan_records(records, root: Path, filename_column: str) -> list[tuple]:
+    """Check the entire selection before opening a waveform or replacing an image."""
+    if records.empty:
+        raise ValueError("PTB-XL selection is empty")
+    seen = set()
+    patients = {}
+    waveforms = {}
+    plan = []
+    for _, row in records.iterrows():
+        ecg_id = _positive_integer(row["ecg_id"], "ecg_id")
+        if ecg_id in seen:
+            raise ValueError("duplicate ecg_id in PTB-XL selection")
+        seen.add(ecg_id)
+        split = split_from_fold(_positive_integer(row["strat_fold"], "strat_fold"))
+        patient = str(row["patient_id"]).strip()
+        if patient.lower() in MISSING_IDENTIFIER_VALUES:
+            raise ValueError("PTB-XL patient_id must be non-empty")
+        # The database also represents numeric patient IDs as e.g. 123.0.
+        numeric = re.fullmatch(r"([0-9]+)(?:\.0+)?", patient)
+        key = str(int(numeric[1])) if numeric else patient
+        if patients.setdefault(key, split) != split:
+            raise ValueError("PTB-XL patient appears in multiple splits")
+        record = str(row[filename_column])
+        if record.strip().lower() in MISSING_IDENTIFIER_VALUES:
+            raise ValueError(f"PTB-XL {filename_column} must be non-empty")
+        resolved = (root / record).resolve()
+        if waveforms.setdefault(resolved, split) != split:
+            raise ValueError("PTB-XL waveform appears in multiple splits")
+        plan.append((f"ptbxl-{ecg_id:05d}", patient, split, row))
+    return plan
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Render PTB-XL records and create manifests")
     parser.add_argument("--ptbxl-root", type=Path, required=True)
@@ -198,17 +257,20 @@ def main() -> None:
     if not database_csv.is_file() or not statements_csv.is_file():
         raise SystemExit("PTB-XL metadata files were not found under --ptbxl-root")
 
-    records = pd.read_csv(database_csv, index_col="ecg_id")
+    records = pd.read_csv(
+        database_csv, dtype={"ecg_id": str, "strat_fold": str, "patient_id": str}
+    )
     statements = pd.read_csv(statements_csv, index_col=0)
     if args.limit is not None:
+        if args.limit <= 0:
+            raise ValueError("--limit must be positive")
         records = records.iloc[: args.limit]
 
     split_rows: dict[str, list[dict]] = {"train": [], "validation": [], "test": []}
     filename_column = "filename_lr" if args.sampling_rate == 100 else "filename_hr"
 
-    for number, (ecg_id, row) in enumerate(records.iterrows(), start=1):
-        split = split_from_fold(int(row["strat_fold"]))
-        sample_id = f"ptbxl-{int(ecg_id):05d}"
+    plan = _plan_records(records, args.ptbxl_root, filename_column)
+    for number, (sample_id, patient, split, row) in enumerate(plan, start=1):
         record_rel = str(row[filename_column])
         record_path = args.ptbxl_root / record_rel
         # ECG IDs are only unique within a dataset. Bind cached pixels to the
@@ -217,11 +279,13 @@ def main() -> None:
         # The same ECG has separate low- and high-resolution source waveforms.
         output_image = (
             args.output_root / "images" / f"{args.sampling_rate}hz"
-            / split / f"{sample_id}-{source_key}.png"
+            # Earlier renders assumed every lead was already expressed in mV.
+            / split / f"{sample_id}-mv-{source_key}.png"
         )
         if args.overwrite or not output_image.is_file():
             record = wfdb.rdrecord(str(record_path))
-            render_ecg(record.p_signal, float(record.fs), list(record.sig_name), output_image)
+            signal = _millivolts(record, args.sampling_rate)
+            render_ecg(signal, float(record.fs), list(record.sig_name), output_image)
 
         codes = ast.literal_eval(str(row["scp_codes"]))
         label_groups = statement_label_groups(codes, statements)
@@ -233,7 +297,7 @@ def main() -> None:
         split_rows[split].append(
             {
                 "id": sample_id,
-                "patient_id": str(row["patient_id"]),
+                "patient_id": patient,
                 "split": split,
                 "image": image_value,
                 "labels": labels,

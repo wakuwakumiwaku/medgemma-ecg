@@ -182,6 +182,24 @@ def make_target(
     }
 
 
+def _millivolts(record, requested_rate: int) -> np.ndarray:
+    """Match the WFDB time base and lead amplitudes to the chart calibration."""
+    if record.fs != requested_rate:
+        raise ValueError(f"WFDB sampling rate {record.fs} does not match {requested_rate} Hz")
+    units = record.units
+    if units is None or len(units) != len(record.sig_name):
+        raise ValueError("WFDB requires one voltage unit per lead")
+    # WFDB p_signal already accounts for each channel's ADC gain and baseline.
+    # Only convert the physical units, in the original channel order.
+    scales = {"V": 1000.0, "mV": 1.0, "uV": 0.001, "µV": 0.001, "μV": 0.001}
+    factors = []
+    for index, unit in enumerate(units):
+        if unit not in scales:
+            raise ValueError(f"Unsupported WFDB voltage unit at channel {index}: {unit!r}")
+        factors.append(scales[unit])
+    return record.p_signal * np.asarray(factors)
+
+
 def _positive_integer(value: object, field: str) -> int:
     # Accept integral CSV decimals but never truncate IDs or fractional folds.
     match = re.fullmatch(r"([0-9]+)(?:\.0+)?", str(value).strip())
@@ -261,11 +279,13 @@ def main() -> None:
         # The same ECG has separate low- and high-resolution source waveforms.
         output_image = (
             args.output_root / "images" / f"{args.sampling_rate}hz"
-            / split / f"{sample_id}-{source_key}.png"
+            # Earlier renders assumed every lead was already expressed in mV.
+            / split / f"{sample_id}-mv-{source_key}.png"
         )
         if args.overwrite or not output_image.is_file():
             record = wfdb.rdrecord(str(record_path))
-            render_ecg(record.p_signal, float(record.fs), list(record.sig_name), output_image)
+            signal = _millivolts(record, args.sampling_rate)
+            render_ecg(signal, float(record.fs), list(record.sig_name), output_image)
 
         codes = ast.literal_eval(str(row["scp_codes"]))
         label_groups = statement_label_groups(codes, statements)

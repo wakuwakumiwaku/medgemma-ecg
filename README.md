@@ -84,6 +84,12 @@ folds, and any patient or resolved waveform path shared across splits. Multiple
 records for one patient within a split are allowed. The manifest validator also
 checks patient separation across input files.
 
+The WFDB sampling rate must match the selected 100 or 500 Hz source. Before
+plotting, each lead is converted from volts, millivolts or microvolts to mV
+using the physical units in the header. Missing or unsupported units stop the
+render. The `-mv-` filename marker separates these images from older renders
+that assumed millivolts; the previous files are not deleted.
+
 Rendered images are cached under `images/<sampling-rate>hz/<split>/`. Image
 filenames include a SHA-256 digest of the resolved source waveform path, so using
 another dataset root or changing a record's source path cannot silently reuse

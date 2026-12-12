@@ -9,6 +9,8 @@ from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 
+from medgemma_ecg.strict_json import strict_decoder
+
 ALLOWED_SPLITS = {"train", "validation", "test"}
 REQUIRED_FIELDS = {"id", "patient_id", "split", "image", "labels", "target", "source"}
 MISSING_IDENTIFIER_VALUES = {"", "nan", "none", "null"}
@@ -21,13 +23,14 @@ class ManifestError(ValueError):
 def load_jsonl(path: str | Path) -> list[dict]:
     path = Path(path)
     rows: list[dict] = []
+    decoder = strict_decoder()
     with path.open("r", encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, start=1):
             if not line.strip():
                 continue
             try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
+                row = decoder.decode(line)
+            except ValueError as exc:
                 raise ManifestError(f"{path}:{line_number}: invalid JSON: {exc}") from exc
             if not isinstance(row, dict):
                 raise ManifestError(f"{path}:{line_number}: row must be a JSON object")
@@ -156,7 +159,7 @@ def write_jsonl(path: str | Path, rows: Iterable[dict]) -> None:
         with staged.open("w", encoding="utf-8") as handle:
             for row in rows:
                 clean = {key: value for key, value in row.items() if not key.startswith("_")}
-                handle.write(json.dumps(clean, ensure_ascii=False) + "\n")
+                handle.write(json.dumps(clean, ensure_ascii=False, allow_nan=False) + "\n")
         if previous_mode is not None:
             staged.chmod(previous_mode)
         os.replace(staged, path)
